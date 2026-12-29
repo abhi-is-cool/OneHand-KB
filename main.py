@@ -47,7 +47,10 @@ class App:
         self.tap = Debounce(25)
         self.scroll = Debounce(25)
         self.drag = Debounce(25)
-        self.scrolling = False
+        # SCROLL steps through these. With a dead X axis, HORZ lets the working axis move sideways.
+        self.modes = ("move", "scroll") if getattr(cfg, "JOY_X_ENABLED", True) else ("move", "horz", "scroll")
+        self.mode = "move"
+        self.est_x = None               # estimated pointer x in counts, None until synced to the left edge
         self.dragging = False
         self.sent_buttons = 0
         self.last_mouse = time.ticks_ms()
@@ -96,7 +99,7 @@ class App:
     def pointer(self, now, ready):
         tapped = self.tap.update(any([p.value() == 0 for p in self.tap_pins]), now)
         if self.scroll.update(self.scroll_pin.value() == 0, now):
-            self.scrolling = not self.scrolling
+            self.mode = self.modes[(self.modes.index(self.mode) + 1) % len(self.modes)]
             self.beep(8)
         if self.drag.update(self.drag_pin.value() == 0, now):
             self.dragging = not self.dragging
@@ -104,6 +107,7 @@ class App:
         if tapped:
             self.dragging = False           # a tap always lets go of a drag
         if not ready:
+            self.est_x = None               # pointer position unknown after a reconnect
             self.dragging = False
             self.sent_buttons = 0
             self.last_mouse = now
@@ -119,28 +123,62 @@ class App:
         # Hold the pointer still during a tap so pressing does not nudge it.
         if not self.tap.state:
             x, y = self.adc_x.read_u16() >> 4, self.adc_y.read_u16() >> 4
-            speed = cfg.SCROLL_SPEED if self.scrolling else cfg.POINTER_SPEED
-            dx = self.axis_x.steps(x, speed, elapsed)
+            speed = cfg.SCROLL_SPEED if self.mode == "scroll" else cfg.POINTER_SPEED
+            # JOY_X_ENABLED = False ignores a faulty X axis instead of letting it run the pointer away
+            dx = self.axis_x.steps(x, speed, elapsed) if getattr(cfg, "JOY_X_ENABLED", True) else 0
             dy = self.axis_y.steps(y, speed, elapsed)
             if cfg.SWAP_XY:
                 dx, dy = dy, dx
             if cfg.INVERT_X:
                 dx = -dx
-            if cfg.INVERT_Y:
+            if self.mode == "horz":
+                dx, dy = dy, 0              # stick away from you = pointer right
+                dx = self.wrap(dx)
+            elif cfg.INVERT_Y:
                 dy = -dy
-            if self.scrolling:
+            if self.mode == "scroll":
                 dx, dy, wheel = 0, 0, -dy
         buttons = 1 if self.tap.state or self.dragging else 0
         if dx or dy or wheel or buttons != self.sent_buttons:
             if self.hid.mouse(buttons, dx, dy, wheel):
                 self.sent_buttons = buttons
 
+    def slam(self, direction):
+        """Push the pointer hard against one screen edge, so its position is known again."""
+        for _ in range(getattr(cfg, "WRAP_SLAM_REPORTS", 40)):
+            self.hid.mouse(0, 127 * direction, 0, 0)
+            time.sleep_ms(8)
+
+    def wrap(self, dx):
+        """Track the pointer sideways and jump to the other edge when it passes one."""
+        width = getattr(cfg, "WRAP_COUNTS", 600)
+        if self.est_x is None:              # first use: start from the left edge
+            self.slam(-1)
+            self.est_x = 0
+        if not dx or self.dragging:         # never wrap in the middle of a drag
+            if dx:
+                self.est_x = max(0, min(width, self.est_x + dx))
+            return dx
+        self.est_x += dx
+        if self.est_x > width:              # off the right edge: reappear on the left
+            self.slam(-1)
+            self.est_x = 0
+            return 0
+        if self.est_x < 0:                  # off the left edge: reappear on the right
+            self.slam(1)
+            self.est_x = width
+            return 0
+        return dx
+
     def draw(self, ready):
         if not ready:
             self.lcd.show("Bluetooth: pair", cfg.DEVICE_NAME)
             return
         top, bottom = self.keyboard.lines()
-        flag = "DRAG" if self.dragging else "SCRL" if self.scrolling else ""
+        flag = "DRAG" if self.dragging else {"scroll": "SCRL", "horz": "HORZ"}.get(self.mode, "")
+        idle = not (self.keyboard.group or self.keyboard.in_phrases)
+        if self.mode == "horz" and idle and self.est_x is not None:
+            bottom = "x %d/%d" % (self.est_x, getattr(cfg, "WRAP_COUNTS", 600))
         if flag and len(top) <= 11:
             top = top + " " * (12 - len(top)) + flag
         self.lcd.show(top, bottom)
